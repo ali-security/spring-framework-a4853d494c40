@@ -1,0 +1,163 @@
+name: "Seal Build"
+
+# Spring Framework 5.3.x builds on Concourse (ci/scripts/build-project.sh runs
+# `./gradlew --max-workers=4 build`, ci/scripts/check-project.sh runs `check`
+# on the JDK 11/14/15 images); there is no upstream GitHub Actions build. This
+# workflow runs the same Gradle build on GitHub Actions, split by module group
+# so each leg fits the job budget, and uploads the spring-webflux jar.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test selector (e.g. ':spring-webflux:test --tests FooTests'); empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "Build (${{ matrix.leg.name }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        leg:
+          - name: spring-webflux
+            artifact: true
+            jdk: "8"
+            tasks: ":spring-webflux:jar :spring-webflux:check"
+          - name: core
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-jcl:check :spring-core:check :kotlin-coroutines:check :spring-instrument:check"
+          - name: beans-context
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-beans:check :spring-aop:check :spring-expression:check :spring-context:check :spring-context-indexer:check :spring-context-support:check :spring-aspects:check"
+          - name: data
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-tx:check :spring-jdbc:check :spring-orm:check :spring-oxm:check :spring-r2dbc:check :spring-jms:check"
+          - name: messaging-websocket
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-messaging:check :spring-websocket:check"
+          - name: spring-web
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-web:check"
+          - name: webmvc
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-webmvc:check"
+          - name: test-integration
+            artifact: false
+            jdk: "8"
+            tasks: ":spring-test:check :integration-tests:check :framework-bom:check"
+          # Upstream Concourse also runs `check` on JDK 11 (jdk11-build job);
+          # here the tests of beans/context run on JDK 11 via the project's own
+          # -DcustomJavaHome switch (gradle/custom-java-home.gradle).
+          - name: beans-context-jdk11
+            artifact: false
+            jdk: "11"
+            tasks: ":spring-beans:check :spring-context:check"
+    env:
+      GRADLE_FLAGS: "--no-daemon --max-workers=4 --console=plain --no-scan --no-build-cache --stacktrace --continue"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 11 and JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # JDK 8 is listed last so it stays JAVA_HOME: Gradle runs on it and
+          # compiles the main classes (the release jar was built with 1.8.0).
+          java-version: |
+            11
+            8
+          cache: gradle
+
+      - name: Configure Gradle (test reporting, no lint gates, no build-scan plugins)
+        shell: bash
+        run: |
+          # repo.spring.io/plugins-release now answers 401. The
+          # io.spring.ge.conventions plugin only wires the ge.spring.io
+          # Gradle Enterprise build scans / remote build cache (unreachable
+          # without Spring's credentials), so drop it from the runner's
+          # settings.gradle. The plugin repository is pointed at a
+          # JCenter-backed mirror instead: the asciidoctor 3.1.0 plugins need
+          # org.ysb33r.gradle:grolifant:0.14, which was published only to the
+          # retired JCenter (absent from the Plugin Portal/Central).
+          sed -i -e 's#https://repo\.spring\.io/plugins-release#https://repo.huaweicloud.com/repository/maven#' -e '/io\.spring\.ge\.conventions/d' -e '/io\.spring\.gradle-enterprise-conventions/d' settings.gradle
+          if grep -nE 'plugins-release|ge\.conventions|gradle-enterprise-conventions' settings.gradle; then
+            echo "settings.gradle strip failed"; exit 1
+          fi
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal.gradle <<'GRADLE'
+          // Tests started but never finished (e.g. a hang that trips the Test
+          // task timeout below) are named at the end of the build.
+          def sealRunning = java.util.concurrent.ConcurrentHashMap.newKeySet()
+          gradle.buildFinished {
+              sealRunning.each { println "SEAL UNFINISHED TEST (still running when the build ended): ${it}" }
+          }
+          allprojects {
+              // Checkstyle (incl. checkstyleNohttp) is a style gate, not a test.
+              tasks.withType(org.gradle.api.plugins.quality.Checkstyle).configureEach { enabled = false }
+              // ServiceLoaderTests assume a JAXP DocumentBuilderFactory service
+              // entry on the classpath; xercesImpl provides it.
+              if (path == ':spring-beans') {
+                  plugins.withId('java') { dependencies.add('testRuntimeOnly', 'xerces:xercesImpl:2.12.2') }
+              }
+              tasks.withType(Test).configureEach { t ->
+                  t.outputs.upToDateWhen { false }
+                  // A hung test fails after 5 minutes instead of eating the job budget.
+                  t.systemProperty 'junit.jupiter.execution.timeout.testable.method.default', '5 m'
+                  t.timeout = java.time.Duration.ofMinutes(40)
+                  t.beforeTest { d -> sealRunning.add("${t.path} ${d.className} > ${d.name}".toString()) }
+                  t.afterTest { d, r -> sealRunning.remove("${t.path} ${d.className} > ${d.name}".toString()) }
+                  t.testLogging {
+                      events "failed"
+                      exceptionFormat "full"
+                      showStackTraces true
+                  }
+                  t.afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println "TEST SUMMARY ${t.path}: tests=${result.testCount} passed=${result.successfulTestCount} failed=${result.failedTestCount} skipped=${result.skippedTestCount} result=${result.resultType}"
+                      }
+                  }
+              }
+          }
+          GRADLE
+          echo "PROJECT_VERSION=$(sed -n 's/^version=//p' gradle.properties)" >> "$GITHUB_ENV"
+          if [ "${{ matrix.leg.jdk }}" = "11" ]; then
+            echo "SEAL_JDK_ARGS=-DcustomJavaHome=$JAVA_HOME_11_X64" >> "$GITHUB_ENV"
+          else
+            echo "SEAL_JDK_ARGS=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        if: ${{ inputs.test-filter == '' || matrix.leg.artifact }}
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew $GRADLE_FLAGS :spring-webflux:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew $GRADLE_FLAGS $SEAL_JDK_ARGS ${{ matrix.leg.tasks }}
+          fi
+
+      - name: Test report
+        if: ${{ !cancelled() && (inputs.test-filter == '' || matrix.leg.artifact) }}
+        shell: bash
+        run: python3 .github/scripts/seal_test_report.py "${{ matrix.leg.name }}"
+
+      - name: Upload spring-webflux jar
+        if: ${{ matrix.leg.artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-webflux-jar
+          path: spring-webflux/build/libs/spring-webflux-${{ env.PROJECT_VERSION }}.jar
+          if-no-files-found: error
