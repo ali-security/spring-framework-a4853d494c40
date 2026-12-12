@@ -17,13 +17,18 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.web.servlet.handler.PathPatternsTestUtils;
 
@@ -94,6 +99,38 @@ class PathResourceLookupFunctionTests {
 		assertThat(result.isPresent()).isTrue();
 
 		assertThat(result.get().getFile()).isEqualTo(defaultResource.getFile());
+	}
+
+	@Test
+	void fileSystemResource(@TempDir Path tempDir) throws Exception {
+		Path staticDir = Files.createDirectories(tempDir.resolve("root").resolve("static"));
+		Path file = Files.write(staticDir.resolve("response.txt"), "Hello World!".getBytes(StandardCharsets.UTF_8));
+		FileSystemResource location = new FileSystemResource(staticDir.toString() + "/");
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+		ServerRequest request = initRequest("GET", "/resources/response.txt");
+
+		Optional<Resource> result = function.apply(request);
+		assertThat(result.isPresent()).isTrue();
+		assertThat(result.get().getFile()).isEqualTo(file.toFile());
+	}
+
+	@Test
+	void fileSystemResourceWithEncodedPathTraversal(@TempDir Path tempDir) throws Exception {
+		Path rootDir = Files.createDirectories(tempDir.resolve("root"));
+		Path staticDir = Files.createDirectories(rootDir.resolve("static"));
+		Files.write(rootDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		FileSystemResource location = new FileSystemResource(staticDir.toString() + "/");
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testPathTraversal(function, "/resources/%2f%2f..%2fsecret.txt");
+		testPathTraversal(function, "/resources/%2F%2F..%2Fsecret.txt");
+		testPathTraversal(function, "/resources/%2f%2f%2e%2e%2fsecret.txt");
+		testPathTraversal(function, "/resources/%2f/..%2fsecret.txt");
+	}
+
+	private void testPathTraversal(PathResourceLookupFunction function, String requestPath) {
+		Optional<Resource> result = function.apply(initRequest("GET", requestPath));
+		assertThat(result).as(requestPath).isNotPresent();
 	}
 
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
